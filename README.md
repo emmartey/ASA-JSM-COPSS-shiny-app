@@ -29,23 +29,29 @@ The app reads public Google Sheets:
 
 ## Run locally
 
-1. Install required packages in R:
+From the repository root, start R 4.5.2 and restore the locked dependencies:
 
 ```r
-install.packages(c(
-  "shiny","bslib","dplyr","stringr","lubridate","ggplot2","DT",
-  "googlesheets4","tidyr","httr2","purrr","readr","leaflet","sf",
-  "tigris","rnaturalearth","rnaturalearthdata","tidygeocoder","networkD3"
-))
-```
-
-2. Launch the app:
-
-```r
+renv::restore()
 shiny::runApp()
 ```
 
-## Notes
+The project `.Rprofile` activates `renv` on startup. If you started R with `--vanilla`, run `source("renv/activate.R")` first.
 
-- The app uses link/public access to Google Sheets (`gs4_deauth()`).
-- Geocode lookups are cached in `jsm_city_geocodes.csv`.
+## Maintain the data
+
+- The app reads the public sheets without signing in. **Data** reports the status of each sheet. If a read fails, the app uses that session's last successful read or the matching CSV in `data/`. The bundled snapshots were refreshed on December 2, 2026. To refresh them, export each source tab as CSV and replace its matching snapshot.
+- Update `jsm_city_geocodes.csv` when adding a host city. Use the same city, state or province, and country spelling as the JSM sheet and include decimal latitude and longitude. The map reads this file without making geocoding requests.
+- After checking an awardee's OpenAlex profile against their biographical or institutional record, add it to `data/openalex-awardees.csv` using the awardee name and affiliation as they appear in the source sheet. Alternatively, supply an `AwardeeOpenAlexID` column in the COPSS sheets. For shared awards, use one semicolon-space-delimited ID per awardee in the same order. The Spotlight shows publication data only for awardees with an ID. Set `OPENALEX_API_KEY` in the runtime environment if needed for API access.
+
+## Deploy to Posit Connect Cloud
+
+When deployment files or dependencies change, regenerate the manifest using the restored R library. Install `rsconnect` in your user library if needed.
+
+```r
+rsconnect::writeManifest(
+  appFiles = c("app.R", "jsm_city_geocodes.csv", list.files("data", full.names = TRUE))
+)
+```
+
+Push the app files and manifest to the branch connected to Posit Connect Cloud. If automatic publishing is disabled, use **Republish** on the existing content in Connect Cloud.

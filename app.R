@@ -32,7 +32,7 @@
 #  1) install.packages(c(
 #       "shiny","bslib","dplyr","stringr","lubridate","ggplot2","DT",
 #       "googlesheets4","tidyr","httr2","purrr","readr","leaflet","sf",
-#       "tigris","rnaturalearth","rnaturalearthdata","tidygeocoder","networkD3"
+#       "tigris","rnaturalearth","rnaturalearthdata","networkD3"
 #     ))
 #  2) shiny::runApp()
 
@@ -53,7 +53,6 @@ library(sf)
 library(tigris)   
 library(rnaturalearth)  
 library(rnaturalearthdata)
-library(tidygeocoder) 
 library(networkD3)
 
 # -----------------------------
@@ -118,13 +117,36 @@ asa_gg <- function() {
 # -----------------------------
 `%||%` <- function(x, y) if (is.null(x) || length(x) == 0 || all(is.na(x))) y else x
 
-safe_sheet_names <- function(url) {
-  tryCatch(sheet_names(url), error = function(e) character(0))
-}
-
 safe_read_sheet <- function(url, sheet) {
   tryCatch(read_sheet(url, sheet = sheet),
            error = function(e) tibble(.error = conditionMessage(e)))
+}
+
+standardize_award_descriptions <- function(data) {
+  if (".error" %in% names(data)) return(data)
+  required <- c("AwardName", "AboutAward", "LearnMoreLink")
+  if (!all(required %in% names(data))) {
+    return(tibble(.error = "COPSS award description columns are missing."))
+  }
+  select(data, all_of(required))
+}
+
+load_dashboard_source <- function(url, sheet, snapshot, standardize, previous) {
+  live <- standardize(safe_read_sheet(url, sheet))
+  if (!".error" %in% names(live)) return(list(data = live, status = "Loaded"))
+  if (!is.null(previous)) {
+    return(list(data = previous, status = "Showing previously loaded data"))
+  }
+
+  backup <- tryCatch(
+    standardize(read_csv(snapshot, col_types = cols(.default = col_character()),
+                         name_repair = "minimal")),
+    error = function(e) tibble(.error = conditionMessage(e))
+  )
+  if (!".error" %in% names(backup)) {
+    return(list(data = backup, status = "Showing bundled snapshot"))
+  }
+  list(data = live, status = "Unavailable")
 }
 
 canon_names <- function(x) {
@@ -166,8 +188,15 @@ standardize_copss <- function(df) {
     return(tibble(.error = paste("COPSS sheet missing columns:", paste(missing, collapse = ", "))))
   }
   
+  id_column <- which(nm_can == "awardeeopenalexid")
+  # Shared awards require one ID per listed awardee to avoid misattribution.
+  ids <- if (length(id_column) == 1) as.character(df[[id_column]]) else NA_character_
+  ids <- ifelse(str_count(df$Awardee, fixed("; ")) == str_count(ids, fixed("; ")),
+                ids, NA_character_)
+
   df %>%
     transmute(
+      AwardeeOpenAlexID = ids,
       AwardName = as.character(AwardName),
       Year = suppressWarnings(as.integer(Year)),
       Awardee = as.character(Awardee),
@@ -179,7 +208,7 @@ standardize_copss <- function(df) {
       AwardeeGoogleScholar = as.character(AwardeeGoogleScholar),
       AwardeeHighestDegreeInstitution = as.character(AwardeeHighestDegreeInstitution)
     ) %>%
-    mutate(across(everything(), ~ ifelse(is.na(.x), .x, str_squish(.x))))
+    mutate(across(where(is.character), str_squish))
 }
 
 standardize_jsm <- function(df) {
@@ -220,7 +249,13 @@ standardize_jsm <- function(df) {
       PlenarySessionsWebcast = as.character(PlenarySessionsWebcast),
       EventLogo = as.character(EventLogo)
     ) %>%
-    mutate(across(everything(), ~ ifelse(is.na(.x), .x, str_squish(.x))))
+    mutate(
+      across(where(is.character), str_squish),
+      # ASA identifies the 2018 host as Vancouver, British Columbia, Canada.
+      HostCountry = if_else(Year == 2018L & HostCity == "Vancouver" &
+                              HostState == "British Columbia" & HostCountry == "USA",
+                            "Canada", HostCountry, missing = HostCountry)
+    )
 }
 
 # -----------------------------
@@ -259,60 +294,75 @@ build_youtube_embed <- function(start_url, end_url = NA_character_) {
 # -----------------------------
 # OpenAlex helpers
 # -----------------------------
-oa_find_author_id <- function(name) {
-  req <- request("https://api.openalex.org/authors") %>%
-    req_url_query(search = name, per_page = 1)
-  resp <- req_perform(req)
-  dat <- resp_body_json(resp)
-  if (length(dat$results) == 0) return(NA_character_)
-  dat$results[[1]]$id
-}
-
 oa_get_works <- function(author_id, years_back = 10) {
-  if (is.na(author_id) || !nzchar(author_id)) return(tibble())
   year_min <- as.integer(format(Sys.Date(), "%Y")) - years_back
-  
   req <- request("https://api.openalex.org/works") %>%
     req_url_query(
       filter = paste0("authorships.author.id:", author_id,
                       ",from_publication_date:", year_min, "-01-01"),
-      per_page = 200
-    )
-  resp <- req_perform(req)
-  dat <- resp_body_json(resp)
-  if (length(dat$results) == 0) return(tibble())
-  
-  map_dfr(dat$results, function(w) {
-    authors <- w$authorships %||% list()
-    author_names <- map_chr(authors, ~ .x$author$display_name %||% NA_character_)
-    
+      per_page = 100
+    ) %>%
+    req_timeout(10) %>%
+    req_retry(max_tries = 2, max_seconds = 15)
+  api_key <- Sys.getenv("OPENALEX_API_KEY")
+  use_cursor <- nzchar(api_key)
+  if (use_cursor) req <- req_auth_bearer_token(req, api_key)
+
+  pages <- list()
+  cursor <- "*"
+  partial <- FALSE
+  repeat {
+    page_request <- if (use_cursor) req_url_query(req, cursor = cursor) else
+      req_url_query(req, page = length(pages) + 1L)
+    response <- req_perform(page_request)
+    page <- resp_body_json(response)
+    pages <- c(pages, list(page$results))
+    if (!length(page$results) || length(pages) * 100L >= page$meta$count) break
+    if (use_cursor) {
+      next_cursor <- page$meta$next_cursor
+      if (is.null(next_cursor) || identical(cursor, next_cursor)) {
+        stop("OpenAlex did not return a new cursor.")
+      }
+      cursor <- next_cursor
+    } else if (length(pages) == 100L) {
+      partial <- TRUE
+      break
+    }
+  }
+
+  works <- map_dfr(unlist(pages, recursive = FALSE), function(work) {
+    authors <- work$authorships %||% list()
+
     tibble(
-      title = w$display_name %||% NA_character_,
-      year = suppressWarnings(as.integer(substr(w$publication_date %||% NA_character_, 1, 4))),
-      citations = w$cited_by_count %||% 0L,
-      doi = w$doi %||% NA_character_,
-      openalex_work_url = w$id %||% NA_character_,
-      authors = paste(na.omit(author_names), collapse = ", ")
+      title = work$display_name %||% NA_character_,
+      publication_date = work$publication_date %||% NA_character_,
+      year = suppressWarnings(as.integer(substr(publication_date, 1, 4))),
+      citations = work$cited_by_count %||% 0L,
+      doi = work$doi %||% NA_character_,
+      openalex_work_url = work$id %||% NA_character_,
+      authors = list(tibble(
+        author_id = map_chr(authors, ~ .x$author$id %||% NA_character_),
+        collaborator = map_chr(authors, ~ .x$author$display_name %||% NA_character_)
+      ))
     )
   })
+  attr(works, "partial") <- partial
+  works
 }
 
-oa_top_collaborators <- function(works_df, focal_name, top_n = 10) {
-  if (nrow(works_df) == 0) return(tibble())
-  works_df %>%
-    mutate(auth_list = str_split(authors, ",\\s*")) %>%
-    unnest(auth_list) %>%
-    mutate(auth_list = str_squish(auth_list)) %>%
-    filter(
-      !is.na(auth_list),
-      auth_list != "",
-      str_to_lower(auth_list) != str_to_lower(focal_name)
-    ) %>%
-    count(auth_list, sort = TRUE) %>%
-    slice_head(n = top_n) %>%
-    rename(collaborator = auth_list, n_joint = n)
+oa_top_collaborators <- function(works, focal_id, top_n = 10) {
+  if (nrow(works) == 0) return(tibble())
+  works %>%
+    select(openalex_work_url, authors) %>%
+    unnest(authors) %>%
+    filter(!is.na(author_id), nzchar(collaborator),
+           author_id != paste0("https://openalex.org/", focal_id)) %>%
+    distinct(openalex_work_url, author_id, .keep_all = TRUE) %>%
+    group_by(author_id) %>%
+    summarize(collaborator = first(collaborator), n_joint = n(), .groups = "drop") %>%
+    arrange(desc(n_joint), collaborator) %>%
+    slice_head(n = top_n)
 }
-
 
 # -----------------------------
 # Map helpers
@@ -329,42 +379,13 @@ make_place_key <- function(city, state, country) {
 }
 
 
-get_city_geocodes <- function(jsm_events) {
-  
-  places <- jsm_events %>%
-    filter(!is.na(HostCity), HostCity != "",
-           !is.na(HostCountry), HostCountry != "") %>%
-    mutate(
-      HostState = ifelse(is.na(HostState), "", HostState),
-      place = make_place_key(HostCity, HostState, HostCountry)
-    ) %>%
-    distinct(place, HostCity, HostState, HostCountry)
-  
-  if (file.exists(geo_cache_path)) {
-    geo <- read_csv(geo_cache_path, show_col_types = FALSE)
-    missing <- anti_join(places, geo, by = "place")
-  } else {
-    geo <- tibble(place = character(), lat = double(), lon = double())
-    missing <- places
-  }
-  
-  if (nrow(missing) > 0) {
-    # Geocode missing places (Nominatim by default; be gentle with rate limits)
-    new_geo <- missing %>%
-      mutate(query = place) %>%
-      tidygeocoder::geocode(address = query, method = "osm",
-                            lat = lat, long = lon, timeout = 10)
-    
-    geo <- bind_rows(geo, new_geo %>% select(place, lat, lon)) %>%
-      distinct(place, .keep_all = TRUE)
-    
-    write_csv(geo, geo_cache_path)
-  }
-  
-  left_join(places, geo, by = "place") %>%
-    filter(!is.na(lat), !is.na(lon))
+read_city_geocodes <- function() {
+  read_csv(geo_cache_path, col_types = cols(
+    place = col_character(), lat = col_double(), lon = col_double()
+  )) %>%
+    filter(is.finite(lat), is.finite(lon)) %>%
+    distinct(place, .keep_all = TRUE)
 }
-
 
 prep_city_tooltips <- function(jsm_events, city_geo) {
   
@@ -382,7 +403,7 @@ prep_city_tooltips <- function(jsm_events, city_geo) {
       .groups = "drop"
     )
   
-  left_join(years_by_city, city_geo, by = c("place", "HostCity", "HostState", "HostCountry"))
+  left_join(years_by_city, city_geo, by = "place")
 }
 
 
@@ -465,7 +486,7 @@ ui <- page_navbar(
     "Data",
     layout_sidebar(
       sidebar = sidebar(
-        actionButton("reload", "Click to \nLoad Data", class = "btn-primary"),
+        actionButton("reload", "Reload Data", class = "btn-primary"),
         br(), br(),
         verbatimTextOutput("load_status"),
         width = 180
@@ -513,10 +534,8 @@ ui <- page_navbar(
         hr(),
         sliderInput("oa_years_back", "OpenAlex Lookback (years)", min = 3, max = 25, value = 10),
         actionButton("refresh_openalex", "Refresh Publications", class = "btn-primary"),
-        div(
-          p(strong("OpenAlex data disclaimer:")), 
-          p("Please be aware that output based on OpenAlex may contain errors or be incomplete.")
-        ),
+        p("Publication data comes from verified OpenAlex profiles."),
+        uiOutput("openalex_coverage"),
         width = 360
       ),
       layout_columns(
@@ -583,42 +602,55 @@ ui <- page_navbar(
 # Server
 # -----------------------------
 server <- function(input, output, session) {
-  
-  output$copss_tab_ui <- renderUI({
-    tabs <- safe_sheet_names(SHEET_COPSS)
-    if (length(tabs) == 0) return(helpText("Could not list COPSS tabs (check access)."))
-    selectInput("copss_tab", NULL, choices = tabs, selected = tabs[[1]])
-  })
-  
-  output$jsm_tab_ui <- renderUI({
-    tabs <- safe_sheet_names(SHEET_JSM)
-    if (length(tabs) == 0) return(helpText("Could not list JSM tabs (check access)."))
-    selectInput("jsm_tab", NULL, choices = tabs, selected = tabs[[1]])
-  })
-  
+  last_good <- reactiveVal(list())
   raw_data <- eventReactive(input$reload, {
-    list(
-      copss1 = safe_read_sheet(SHEET_COPSS,"Sheet1"),
-      copss2 = safe_read_sheet(SHEET_COPSS,"Sheet2"),
-      copss_about = safe_read_sheet(SHEET_COPSS,"Sheet3"),
-      jsm   = safe_read_sheet(SHEET_JSM,"Sheet1")
+    previous <- last_good()
+    load <- function(label, url, sheet, filename, standardize) {
+      load_dashboard_source(url, sheet, file.path("data", filename), standardize, previous[[label]])
+    }
+    sources <- list(
+      "COPSS Sheet1" = load("COPSS Sheet1", SHEET_COPSS, "Sheet1",
+                            "copss-winners-1.csv", standardize_copss),
+      "COPSS Sheet2" = load("COPSS Sheet2", SHEET_COPSS, "Sheet2",
+                            "copss-winners-2.csv", standardize_copss),
+      "COPSS Sheet3" = load("COPSS Sheet3", SHEET_COPSS, "Sheet3",
+                            "copss-about.csv", standardize_award_descriptions),
+      "JSM Sheet1" = load("JSM Sheet1", SHEET_JSM, "Sheet1",
+                          "jsm-events.csv", standardize_jsm)
     )
-  }, ignoreInit = FALSE)
-  
-  copss <- reactive(standardize_copss(bind_rows(raw_data()$copss1, raw_data()$copss2) %>% 
-                                        separate_rows(Awardee, AwardeeAffiliation, AwardeeGoogleScholar, AwardeeHighestDegreeInstitution,
-                                                      sep="; ")))
-  copss_about <- reactive(raw_data()$copss_about)
-  jsm   <- reactive(standardize_jsm(raw_data()$jsm))
-  
-  output$load_status <- renderPrint({
-    a <- copss(); e <- jsm()
-    if (".error" %in% names(a)) { cat("COPSS load error:\n"); print(a); return() }
-    if (".error" %in% names(e)) { cat("JSM load error:\n"); print(e); return() }
-    cat("COPSS rows:", nrow(a), "\n")
-    cat("JSM rows:", nrow(e), "\n")
+    status <- map_chr(sources, "status")
+    sources <- map(sources, "data")
+    loaded <- names(status)[status == "Loaded"]
+    previous[loaded] <- sources[loaded]
+    last_good(previous)
+    list(sources = sources, status = status)
+  }, ignoreNULL = FALSE)
+
+  copss <- reactive({
+    sheets <- raw_data()$sources[c("COPSS Sheet1", "COPSS Sheet2")]
+    available <- discard(sheets, ~ ".error" %in% names(.x))
+    validate(need(length(available) > 0, "COPSS winner data is unavailable. Try Reload Data."))
+    profiles <- read_csv("data/openalex-awardees.csv", col_types = cols(.default = col_character()))
+    bind_rows(available) %>%
+      separate_rows(Awardee, AwardeeAffiliation, AwardeeGoogleScholar,
+                    AwardeeHighestDegreeInstitution, AwardeeOpenAlexID, sep = "; ") %>%
+      mutate(across(c(Awardee, AwardeeAffiliation, AwardeeOpenAlexID), str_trim)) %>%
+      left_join(profiles, by = c("Awardee", "AwardeeAffiliation")) %>%
+      mutate(AwardeeOpenAlexID = coalesce(na_if(AwardeeOpenAlexID, ""), OpenAlexID)) %>%
+      select(-OpenAlexID)
   })
-  
+  copss_about <- reactive(raw_data()$sources[["COPSS Sheet3"]])
+  jsm <- reactive({
+    data <- raw_data()$sources[["JSM Sheet1"]]
+    validate(need(!".error" %in% names(data), "JSM event data is unavailable. Try Reload Data."))
+    data
+  })
+
+  output$load_status <- renderPrint({
+    status <- raw_data()$status
+    cat(paste(names(status), status, sep = ": "), sep = "\n")
+  })
+
   output$copss_preview <- renderDT({
     datatable(copss() %>% 
                 select(Year, AwardName, Awardee, AwardeeAffiliation) %>% 
@@ -892,14 +924,13 @@ server <- function(input, output, session) {
     
     validate(need(nrow(df) > 0, "No JSM events available after filtering."))
     
-    # Geocodes (cached)
-    city_geo <- get_city_geocodes(df)
+    city_geo <- read_city_geocodes()
     
     # Tooltip table
     city_pts <- prep_city_tooltips(df, city_geo) %>%
       filter(!is.na(lat), !is.na(lon))
     
-    validate(need(nrow(city_pts) > 0, "Could not geocode any host cities."))
+    validate(need(nrow(city_pts) > 0, "Coordinates are unavailable for the selected host cities."))
     
     # Base polygons: US states + Canada
     us_states <- tigris::states(cb = TRUE, year = 2022) %>%
@@ -940,17 +971,12 @@ server <- function(input, output, session) {
   # -----------------------------
   # Awardee Spotlight
   # -----------------------------
-  selected_row <- reactiveVal(NULL)
-  
-  observeEvent(input$copss_tbl_rows_selected, {
-    idx <- input$copss_tbl_rows_selected
-    if (length(idx) == 1) selected_row(copss_f()[idx, , drop = FALSE])
-  })
-  
   spotlight <- reactive({
-    sr <- selected_row()
-    validate(need(!is.null(sr), "Click a row in the COPSS Winners table to populate the Awardee Spotlight."))
-    sr
+    idx <- input$copss_tbl_rows_selected
+    validate(need(length(idx) == 1, "Click a row in the COPSS Winners table to populate the Awardee Spotlight."))
+    winners <- copss_f()
+    req(idx <= nrow(winners))
+    winners[idx, , drop = FALSE]
   })
   
   output$spotlight_header <- renderUI({
@@ -991,17 +1017,28 @@ server <- function(input, output, session) {
     tags$div(style = "white-space: pre-wrap; line-height: 1.4;", sr$Citation %||% "")
   })
   
-  oa_data <- eventReactive(input$refresh_openalex, {
+  oa_data <- reactive({
     sr <- spotlight()
-    author_id <- tryCatch(oa_find_author_id(sr$Awardee), error = function(e) NA_character_)
-    works <- tryCatch(oa_get_works(author_id, years_back = input$oa_years_back), error = function(e) tibble())
-    collab <- oa_top_collaborators(works, focal_name = sr$Awardee, top_n = 10)
-    list(author_id = author_id, works = works, collab = collab)
-  }, ignoreInit = FALSE)
-  
+    input$refresh_openalex
+    author_id <- str_remove(sr$AwardeeOpenAlexID, "^https://openalex[.]org/")
+    validate(need(!is.na(author_id) && str_detect(author_id, "^A[0-9]+$"),
+                  "A verified OpenAlex profile is unavailable for this awardee."))
+    works <- tryCatch(oa_get_works(author_id, years_back = input$oa_years_back),
+                      error = function(e) NULL)
+    validate(need(!is.null(works), "OpenAlex could not be reached. Try Refresh Publications."))
+    list(works = works, collab = oa_top_collaborators(works, focal_id = author_id))
+  })
+
+  output$openalex_coverage <- renderUI({
+    data <- tryCatch(oa_data(), shiny.silent.error = function(e) NULL)
+    if (isTRUE(attr(data$works, "partial"))) {
+      tags$p("Summaries use the first 10,000 works returned by OpenAlex.")
+    }
+  })
+
   output$spotlight_collab_plot <- renderPlot({
     d <- oa_data()$collab
-    validate(need(nrow(d) > 0, "No collaborator data returned (OpenAlex author match may be ambiguous)."))
+    validate(need(nrow(d) > 0, "No collaborators were found for the selected period."))
     
     ggplot(d, aes(x = reorder(collaborator, n_joint), y = n_joint)) +
       geom_col() +
@@ -1012,13 +1049,13 @@ server <- function(input, output, session) {
   
   output$spotlight_pubs_tbl <- renderDT({
     works <- oa_data()$works
-    validate(need(nrow(works) > 0, "No works returned (OpenAlex author match may be ambiguous)."))
+    validate(need(nrow(works) > 0, "No publications were found for the selected period."))
     
     top3 <- works %>% arrange(desc(citations)) %>% slice_head(n = 3) %>% mutate(tag = "Top cited")
-    recent <- works %>% arrange(desc(year)) %>% slice_head(n = 1) %>% mutate(tag = "Most recent")
+    recent <- works %>% arrange(desc(publication_date)) %>% slice_head(n = 1) %>% mutate(tag = "Most recent")
     
     out <- bind_rows(top3, recent) %>%
-      distinct(title, .keep_all = TRUE) %>%
+      distinct(openalex_work_url, .keep_all = TRUE) %>%
       mutate(link = ifelse(!is.na(doi), doi, openalex_work_url)) %>%
       select(Tag=tag, Year=year, Citations=citations, Title=title, Link=link)
     
@@ -1028,7 +1065,7 @@ server <- function(input, output, session) {
                                      paste0('<a href="', Link,   
                                             '" target="_blank" rel="noopener noreferrer">',Link,'</a>'),"")
                 ), 
-              escape=FALSE,
+              escape = c("Tag", "Year", "Citations", "Title"),
               options = list(pageLength = 10, scrollX = TRUE), rownames = FALSE)
   })
   
